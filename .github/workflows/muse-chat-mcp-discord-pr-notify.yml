@@ -1,0 +1,87 @@
+# GitHubのプルリクエスト（PR）の作成・終了をDiscordへ知らせるワークフロー。
+#
+# 処理の流れ:
+# 1. PRイベントからタイトル、URL、投稿者、リポジトリ、イベント種別を受け取る。
+# 2. PRが作成された場合は opened、マージされて終了した場合は merged、
+#    マージされずに終了した場合は closed と判定する。
+# 3. jqでDiscord Webhook用のJSON本文を組み立て、Runnerの一時領域に保存する。
+# 4. DISCORD_WEBHOOK_URL を使ってDiscordへPOSTする。
+#
+# 事前準備:
+# - このワークフローを対象リポジトリの .github/workflows/ 配下に配置する。
+# - リポジトリの Settings > Secrets and variables > Actions に
+#   DISCORD_WEBHOOK_URL という名前でDiscord Webhook URLを登録する。
+# - 実行Runnerには jq と curl が必要（ubuntu-latestには通常含まれる）。
+#
+# セキュリティ上の注意:
+# - Webhook URLは秘密情報なので、ログや通知本文に出さず、GitHub Secretで管理する。
+# - pull_request_target はベースリポジトリの権限・Secret環境で動くイベント。
+#   このワークフローはPRのコードをcheckout/実行しない構成だが、今後手順を追加する際も
+#   外部投稿者のコードを実行したり、未信頼データをシェルコードとして評価したりしないこと。
+# - allowed_mentions を空にしているため、PR本文中の文字列などからDiscordの
+#   @everyone/@here/ユーザー通知が意図せず発火するのを防ぐ。
+
+name: Notify Discord on pull request activity
+
+# PRの作成時とクローズ時に起動する。
+# closedイベントにはマージ済み・未マージの両方が含まれるため、下の処理で区別する。
+on:
+  pull_request_target:
+    types: [opened, closed]
+
+# GitHubトークンの権限は使わないため、明示的に空にして最小化する。
+permissions: {}
+
+jobs:
+  notify-discord:
+    name: Send PR notification to Discord
+    runs-on: ubuntu-latest
+    steps:
+      # イベント情報から通知内容を作成する。GitHubコンテキスト値は環境変数として渡し、
+      # jqの --arg でJSONに安全に格納する。タイトルはDiscord上で長くなりすぎないよう
+      # 最大180文字に切り詰める。
+      - name: Build Discord message
+        id: message
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPOSITORY: ${{ github.repository }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+        run: |
+          set -euo pipefail
+          if [[ "$PR_ACTION" == "opened" ]]; then
+            status="opened"
+          elif [[ "$PR_ACTION" == "closed" && "$PR_MERGED" == "true" ]]; then
+            status="merged"
+          else
+            status="closed"
+          fi
+          payload="$(jq -n \
+            --arg repository "$REPOSITORY" \
+            --arg status "$status" \
+            --arg title "${PR_TITLE:0:180}" \
+            --arg author "$PR_AUTHOR" \
+            --arg url "$PR_URL" \
+            '{content: ("**Pull request " + $status + "**\n" + $repository + "\n" + $title + " — by " + $author + "\n" + $url), allowed_mentions: {parse: []}}')"
+          # 一時ファイルを介して次のステップにJSONを渡す。
+          printf '%s' "$payload" > "$RUNNER_TEMP/discord-payload.json"
+
+      # 作成したJSONをDiscord Webhookへ送信する。
+      - name: Send notification to Discord
+        env:
+          # URLをワークフロー本文に直書きせず、GitHub Secretから注入する。
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          # Secret未登録時は、原因が分かるメッセージを出して失敗させる。
+          if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then
+            echo "Missing repository secret: DISCORD_WEBHOOK_URL" >&2
+            exit 1
+          fi
+          # HTTPエラー時は失敗扱いにし、最大20秒でタイムアウトする。
+          curl --fail --silent --show-error --max-time 20 \
+            -H 'Content-Type: application/json' \
+            --data-binary "@${RUNNER_TEMP}/discord-payload.json" \
+            "$DISCORD_WEBHOOK_URL"
