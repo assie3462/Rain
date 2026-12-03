@@ -1,0 +1,43 @@
+name: Notify Discord on pull request opened
+
+on:
+  pull_request_target:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  notify-discord:
+    name: Send PR notification to Discord
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build Discord message
+        id: message
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          payload="$(jq -n \
+            --arg repository "$REPOSITORY" \
+            --arg title "${PR_TITLE:0:180}" \
+            --arg author "$PR_AUTHOR" \
+            --arg url "$PR_URL" \
+            '{content: ("**New pull request opened**\n" + $repository + "\n" + $title + " — by " + $author + "\n" + $url), allowed_mentions: {parse: []}}')"
+          printf '%s' "$payload" > "$RUNNER_TEMP/discord-payload.json"
+
+      - name: Send notification to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then
+            echo "Missing repository secret: DISCORD_WEBHOOK_URL" >&2
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 20 \
+            -H 'Content-Type: application/json' \
+            --data-binary "@${RUNNER_TEMP}/discord-payload.json" \
+            "$DISCORD_WEBHOOK_URL"
